@@ -20,6 +20,16 @@ y lo que necesita el visor de cortes (transversales · axial · tangencial · pa
     pano_mx.png       panorámica ya calculada de cada arcada: vista previa inmediata y comprobación
     pano_md.png       visual de que la curva está bien puesta
 
+y, diente a diente (TotalSegmentator · tarea "teeth", un segundo modelo sobre el mismo volumen):
+
+    teeth.nii.gz      mapa de etiquetas en la MISMA rejilla que labels.nii.gz. Cada vóxel lleva el número
+                      FDI de su diente (11-48); la pulpa, el del diente + 100 (111-148). El resto:
+                      1 mandíbula · 2 maxilar · 3/4 canal dentario izq./der. · 5/6 seno maxilar izq./der. ·
+                      7 faringe · 8 puente · 9 corona · 10 implante · 103/104 canal incisivo · 105 canal lingual
+    cbct.json.teeth   qué dientes hay, con su volumen, su centro y su caja en mm (LPS)
+
+Es un extra: si falla, el job termina igual con todo lo demás y un aviso.
+
 Maxilar, mandíbula y canal NO se mallan ni se suben (en el cuaderno eran ~100 MB de STL). No se
 pierden: siguen dentro de labels.nii.gz y se pueden mallar más adelante sin volver a la GPU.
 
@@ -29,6 +39,7 @@ Entrada (job["input"])
     result_urls    alternativa: {"labels.nii.gz": url, ...} (p. ej. URLs prefirmadas de S3)
     input_format   opcional: zip | dcm | nii | nii.gz. Si falta, se deduce del contenido y de la URL
     use_mirroring  opcional (true). false = ~8 veces más rápido y algo menos preciso
+    per_tooth      opcional (true). false = no se separan los dientes uno a uno (no hay teeth.nii.gz)
     name           opcional, solo para los logs
 
 Sin result_url/result_urls no se sube nada: el output trae las métricas y, si cabe, el mapa de
@@ -37,6 +48,7 @@ etiquetas en base64 (útil para probar desde la consola de Runpod).
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -62,6 +74,7 @@ from skimage import measure
 # (y probar) en una máquina sin GPU ni nnU-Net.
 
 MODEL_ROOT = Path(os.environ.get("DENTALSEG_MODEL_ROOT", "/models/nnunet/results"))
+DENTALSEG_DATASET = os.environ.get("DENTALSEG_DATASET", "DentalSegmentator")    # parte del nombre de su carpeta
 WORK_ROOT = Path(os.environ.get("DENTALSEG_WORK_ROOT", "/tmp/dentalseg"))
 MAX_DOWNLOAD = int(os.environ.get("DENTALSEG_MAX_DOWNLOAD_MB", "3000")) * 1024 * 1024
 MAX_UNZIPPED = int(os.environ.get("DENTALSEG_MAX_UNZIPPED_MB", "8000")) * 1024 * 1024
@@ -77,6 +90,14 @@ ARCH_LABELS = {"mx": 3, "md": 4}
 PANO_FILES = {"mx": "pano_mx.png", "md": "pano_md.png"}
 VIEWER_MARGIN_XY, VIEWER_MARGIN_Z = 25.0, 20.0         # mm alrededor de los dientes que conserva volume.nii.gz
 VOLUME_EXTS = (".nii.gz", ".nii", ".nrrd", ".mha", ".mhd")
+
+# Dientes uno a uno. DENTALSEG_TEETH=0 lo apaga en una imagen construida sin TotalSegmentator.
+TEETH_ENABLED = os.environ.get("DENTALSEG_TEETH", "1") == "1"
+TEETH_DEVICE = os.environ.get("DENTALSEG_TEETH_DEVICE", "gpu")   # gpu | cpu | mps (Mac, sólo pruebas)
+TEETH_FILE, TEETH_TASK = "teeth.nii.gz", "teeth"
+TOOTH_CODES = range(11, 49)                            # FDI 11-48
+LINGUAL_CANAL = 105                                    # el único nombre sin número FDI por encima de 10
+MIN_AGREEMENT_PCT = 70.0                               # por debajo, los dos modelos no ven los mismos dientes
 
 
 class InputError(Exception):
@@ -106,8 +127,10 @@ def get_predictor():
     from nnunetv2.inference.predict_from_raw_data import nnUNetPredictor
 
     started = time.time()
+    # En MODEL_ROOT conviven los modelos de TotalSegmentator (ver run_teeth): se pide el suyo por nombre.
     cands = sorted(p for p in MODEL_ROOT.rglob("nnUNetTrainer__nnUNetPlans__3d_fullres")
-                   if "__MACOSX" not in p.parts and (p / "plans.json").is_file())
+                   if "__MACOSX" not in p.parts and (p / "plans.json").is_file()
+                   and DENTALSEG_DATASET in p.parent.name)
     if not cands:
         raise RuntimeError(f"no se encontró el modelo bajo {MODEL_ROOT}")
     model_dir = cands[0]
@@ -150,6 +173,172 @@ def run_nnunet(nifti_in: Path, out_trunc: Path, use_mirroring: bool) -> Path:
     if not out.is_file():
         raise RuntimeError("nnU-Net no escribió la segmentación")
     return out
+
+
+# --------------------------------------------------------------------------- #
+#  Dientes uno a uno (TotalSegmentator · tarea "teeth")
+# --------------------------------------------------------------------------- #
+
+_FDI = re.compile(r"_fdi(\d+)$")
+
+
+def teeth_classes() -> dict[int, str]:
+    """{índice del modelo: nombre}. Se lee de TotalSegmentator: es quien sabe qué entrenó."""
+    from totalsegmentator.map_to_binary import class_map
+    return dict(class_map[TEETH_TASK])
+
+
+def tooth_codes(classes: dict[int, str]) -> tuple[np.ndarray, dict[int, str]]:
+    """(tabla índice del modelo -> código de salida, {código: nombre}).
+
+    Los índices del modelo son correlativos (el 19 es el diente 21) y cambian si el modelo se
+    reentrena con otra lista. Lo que se entrega es el número que ya trae el nombre de cada clase
+    (..._fdi21 -> 21, ..._pulp_fdi121 -> 121): estable y legible sin tabla."""
+    lut = np.zeros(max(classes) + 1, np.uint8)
+    names: dict[int, str] = {}
+    libre = 200                                         # nombres futuros sin número: del 200 en adelante
+    for index, name in sorted(classes.items()):
+        m = _FDI.search(name)
+        if m:
+            code = int(m.group(1))
+        elif name == "lingual_canal":
+            code = LINGUAL_CANAL
+        elif index < min(TOOTH_CODES):
+            code = index                                # 1-10: mandíbula ... implante
+        else:
+            code, libre = libre, libre + 1
+        if not 0 < code < 256 or code in names:
+            raise RuntimeError(f"la clase {index} ({name}) no tiene un código propio: {code}")
+        lut[index] = code
+        names[code] = name
+    return lut, names
+
+
+def teeth_models() -> list[str]:
+    """Carpetas de los modelos que necesita la tarea "teeth". Lanza si falta alguno o si su lista de
+    clases no se puede numerar: es la prueba de humo del build, para no enterarse en el primer job."""
+    from nnunetv2.utilities.dataset_name_id_conversion import maybe_convert_to_dataset_name
+    from totalsegmentator.bin.totalseg_download_weights import TASK_TO_ID
+
+    _, names = tooth_codes(teeth_classes())
+    faltan = [c for c in TOOTH_CODES if c % 10 in range(1, 9) and c not in names]
+    if faltan:
+        raise RuntimeError(f"la tarea {TEETH_TASK} no trae los dientes {faltan}")
+    return [maybe_convert_to_dataset_name(task_id) for task_id in TASK_TO_ID[TEETH_TASK]]
+
+
+@contextlib.contextmanager
+def _nnunet_in_process():
+    """TotalSegmentator predice con predict_from_files, que lanza procesos y pasa tensores por
+    /dev/shm: lo mismo que revienta en un contenedor serverless (ver run_nnunet). Mientras dura su
+    llamada se le cambia por la variante secuencial, que da el mismo resultado en el propio proceso.
+
+    De paso se le arregla un fallo de la 2.18.0: sin CUDA el dispositivo es el texto "cpu", su
+    convert_device_to_string devuelve None y el modelo de recorte no arranca."""
+    from nnunetv2.inference.predict_from_raw_data import nnUNetPredictor
+    # Al importarse, este módulo pone SUS versiones de predict_from_files* en nnUNetPredictor. Tiene
+    # que pasar antes de cambiar nada aquí: si no, pisa el cambio y vuelve el multiproceso.
+    import totalsegmentator.nnunet  # noqa: F401
+    from totalsegmentator import python_api
+
+    original = nnUNetPredictor.predict_from_files
+    to_string = python_api.convert_device_to_string
+
+    def secuencial(self, source, target, save_probabilities=False, overwrite=True,
+                   num_processes_preprocessing=None, num_processes_segmentation_export=None,
+                   folder_with_segs_from_prev_stage=None, num_parts=1, part_id=0,
+                   use_cropped_logits_resampling=False):
+        if isinstance(source, str):                     # una carpeta: nnU-Net la lista con un Pool
+            ending = "_0000" + self.dataset_json["file_ending"]
+            source = [[str(f)] for f in sorted(Path(source).iterdir()) if f.name.endswith(ending)]
+        if isinstance(target, str):
+            Path(target).mkdir(parents=True, exist_ok=True)
+        return self.predict_from_files_sequential(source, target, save_probabilities=save_probabilities,
+                                                  overwrite=overwrite,
+                                                  folder_with_segs_from_prev_stage=folder_with_segs_from_prev_stage,
+                                                  use_cropped_logits_resampling=use_cropped_logits_resampling)
+
+    nnUNetPredictor.predict_from_files = secuencial
+    python_api.convert_device_to_string = lambda device: to_string(device) or str(device)
+    try:
+        yield
+    finally:
+        nnUNetPredictor.predict_from_files = original
+        python_api.convert_device_to_string = to_string
+
+
+def run_teeth(nifti_in: Path, out_file: Path) -> Path:
+    """Mapa de etiquetas de la tarea "teeth" (índices del modelo) para el volumen dado."""
+    import importlib.metadata as md
+
+    # Sus pesos van en la MISMA carpeta que los de DentalSegmentator: nnunetv2 lee nnUNet_results una
+    # sola vez, al importarse, y aquí ya lo importó get_predictor(). Con dos carpetas no los encontraría.
+    os.environ.setdefault("TOTALSEG_WEIGHTS_PATH", os.environ.get("nnUNet_results") or str(MODEL_ROOT))
+    from totalsegmentator.config import setup_nnunet
+    setup_nnunet()
+    from totalsegmentator.python_api import totalsegmentator
+
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    with _nnunet_in_process():
+        totalsegmentator(str(nifti_in), str(out_file), ml=True, task=TEETH_TASK, device=TEETH_DEVICE,
+                         quiet=True, nr_thr_resamp=1, nr_thr_saving=1)
+    if not out_file.is_file():
+        raise RuntimeError("TotalSegmentator no escribió la segmentación")
+    MODEL_INFO["teeth"] = {"task": TEETH_TASK, "totalsegmentator": md.version("TotalSegmentator")}
+    return out_file
+
+
+def _same_grid(a: sitk.Image, b: sitk.Image) -> bool:
+    return (a.GetSize() == b.GetSize() and np.allclose(a.GetSpacing(), b.GetSpacing(), atol=1e-4)
+            and np.allclose(a.GetOrigin(), b.GetOrigin(), atol=1e-3)
+            and np.allclose(a.GetDirection(), b.GetDirection(), atol=1e-5))
+
+
+def per_tooth(raw_path: Path, seg: np.ndarray, seg_img: sitk.Image, dest: Path) -> dict:
+    """Escribe teeth.nii.gz (códigos FDI, rejilla de labels.nii.gz) y devuelve su descripción."""
+    raw = sitk.ReadImage(str(raw_path))
+    if not _same_grid(raw, seg_img):                    # no debería pasar; si pasa, se lleva a la rejilla
+        raw = sitk.Resample(raw, seg_img, sitk.Transform(), sitk.sitkNearestNeighbor, 0, raw.GetPixelID())
+    lut, names = tooth_codes(teeth_classes())
+    indices = sitk.GetArrayFromImage(raw).astype(np.int64)
+    if indices.min() < 0 or indices.max() >= len(lut):
+        raise RuntimeError(f"el modelo devolvió la etiqueta {int(indices.max())}, que no está en su lista")
+    codes = lut[indices]                                # z,y,x · uint8
+    out = sitk.GetImageFromArray(codes)
+    out.CopyInformation(seg_img)
+    sitk.WriteImage(out, str(dest), True)
+
+    spacing_xyz = np.array(seg_img.GetSpacing())
+    origin = np.array(seg_img.GetOrigin())
+    direction = np.array(seg_img.GetDirection()).reshape(3, 3)
+    voxel_mm3 = float(np.prod(spacing_xyz))
+    to_mm = lambda ijk: (np.asarray(ijk, float) * spacing_xyz) @ direction.T + origin
+
+    structures = {}
+    boxes = ndimage.find_objects(codes)                 # boxes[c - 1] = caja del código c
+    for code in (int(c) for c in np.unique(codes) if c):
+        box = boxes[code - 1]
+        mask = codes[box] == code
+        n = int(mask.sum())
+        centro = np.array(ndimage.center_of_mass(mask)) + [s.start for s in box]         # z,y,x
+        esquinas = to_mm([[i, j, k] for i in (box[2].start, box[2].stop - 1)
+                          for j in (box[1].start, box[1].stop - 1) for k in (box[0].start, box[0].stop - 1)])
+        structures[str(code)] = {
+            "name": names[code], "voxels": n, "volume_mm3": round(n * voxel_mm3, 1),
+            "centroid_mm": np.round(to_mm(centro[::-1]), 2).tolist(),
+            "bounds_mm": np.round([esquinas.min(0), esquinas.max(0)], 2).tolist(),
+        }
+
+    es_diente = np.isin(codes, list(TOOTH_CODES))
+    total = int(es_diente.sum())
+    dentro = int((es_diente & np.isin(seg, list(ARCH_LABELS.values()))).sum())
+    return {
+        "file": TEETH_FILE, "dtype": "uint8",
+        "fdi": sorted(int(c) for c in structures if int(c) in TOOTH_CODES),
+        "structures": structures,
+        # Cuánto de lo que este modelo llama diente lo es también para labels.nii.gz (etiquetas 3 y 4).
+        "agreement_pct": round(100 * dentro / total, 1) if total else None,
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -638,6 +827,26 @@ def handler(job: dict) -> dict:
         del vol
         t = lap("viewer", t)
 
+        # 4c) dientes uno a uno. Es un extra: si falla, el job sigue con todo lo demás ------------- #
+        teeth, refresh = None, False
+        if TEETH_ENABLED and inp.get("per_tooth", True):
+            stage = "teeth"; _progress(job, stage)
+            try:
+                teeth = per_tooth(run_teeth(nifti, work / "teeth" / "raw.nii.gz"), seg, seg_img,
+                                  out_dir / TEETH_FILE)
+                log(f"dientes: {teeth['fdi']} · coincide con labels en {teeth['agreement_pct']}%")
+                if not teeth["fdi"]:
+                    warnings.append("el modelo por diente no separó ninguno: teeth.nii.gz no trae dientes")
+                elif teeth["agreement_pct"] < MIN_AGREEMENT_PCT:
+                    warnings.append(f"los dientes de teeth.nii.gz solo coinciden en un {teeth['agreement_pct']}% "
+                                    "con los de labels.nii.gz: revisa la numeración antes de usarla")
+            except Exception as exc:                         # noqa: BLE001
+                traceback.print_exc()
+                (out_dir / TEETH_FILE).unlink(missing_ok=True)
+                warnings.append(f"no se pudieron separar los dientes uno a uno: {type(exc).__name__}: {exc}"[:300])
+                refresh = True                               # tras un fallo de la GPU el proceso no es de fiar
+            t = lap("teeth", t)
+
         # 5) a la API -------------------------------------------------------- #
         files = {p.name: {"bytes": p.stat().st_size, "sha256": sha256(p)} for p in sorted(out_dir.iterdir())}
         result = {
@@ -653,9 +862,13 @@ def handler(job: dict) -> dict:
             # volume.* para labels.nii.gz; mm en LPS, como los STL y las curvas), no de la cabecera
             # NIfTI, que está en RAS (x e y cambian de signo). Vóxel (i,j,k) -> i + j*nx + k*nx*ny.
             "viewer": {"volume": vol_info, "labels": LABELS_FILE, "curves": curves, "panos": panos},
+            # Dientes uno a uno (teeth.nii.gz, misma rejilla que labels.nii.gz). null = no se pidió o falló.
+            "teeth": teeth,
             "warnings": warnings,
             "model": dict(MODEL_INFO), "use_mirroring": bool(inp.get("use_mirroring", True)),
         }
+        if refresh:
+            result["refresh_worker"] = True
         if has_target:
             stage = "upload"; _progress(job, stage)
             for fname in files:

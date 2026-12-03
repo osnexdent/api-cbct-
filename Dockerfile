@@ -14,7 +14,9 @@ ENV PYTHONUNBUFFERED=1 \
     nnUNet_raw=/models/nnunet/raw \
     nnUNet_preprocessed=/models/nnunet/preprocessed \
     nnUNet_results=/models/nnunet/results \
-    DENTALSEG_MODEL_ROOT=/models/nnunet/results
+    DENTALSEG_MODEL_ROOT=/models/nnunet/results \
+    TOTALSEG_HOME_DIR=/models/totalseg \
+    TOTALSEG_WEIGHTS_PATH=/models/nnunet/results
 
 RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
     && rm -rf /var/lib/apt/lists/* \
@@ -33,9 +35,16 @@ RUN pip install -r requirements.txt
 COPY download_weights.py .
 RUN python download_weights.py
 
+# 3b) pesos de TotalSegmentator para la tarea "teeth" (dientes uno a uno): el modelo, el que recorta
+#     la zona de los dientes y el que recorta el cráneo. Van en la misma carpeta que los de
+#     DentalSegmentator (ver run_teeth en handler.py). Se apaga el envío de estadísticas de uso:
+#     el worker no avisa a nadie de cada caso que procesa.
+RUN totalseg_download_weights -t teeth \
+    && python -c "from totalsegmentator.config import set_config_key; assert set_config_key('send_usage_stats', False)['send_usage_stats'] is False"
+
 # 4) el handler, y una prueba de humo: carga el modelo en CPU. Si nnunetv2/torch/pesos no
 #    encajan, el fallo aparece AQUÍ, en el build, y no en el primer job de pago.
 COPY handler.py .
-RUN python -c "import handler; handler.get_predictor()"
+RUN python -c "import handler; handler.get_predictor(); print(handler.teeth_models())"
 
 CMD ["python", "-u", "handler.py"]

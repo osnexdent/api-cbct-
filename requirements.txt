@@ -4,3 +4,5 @@ nnunetv2==2.8.1
 SimpleITK==2.5.6
 scikit-image==0.26.0
 trimesh==5.1.0
+# dientes uno a uno (tarea "teeth", de uso libre). Trae nibabel y sus propios entrenadores de nnU-Net
+TotalSegmentator==2.18.0

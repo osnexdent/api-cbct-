@@ -19,7 +19,7 @@ import handler as H
 ROOT = Path(tempfile.mkdtemp(prefix="dentalseg_test_"))
 SERVE, UPLOADS = ROOT / "serve", ROOT / "uploads"
 SERVE.mkdir(); UPLOADS.mkdir()
-BASE = {"labels.nii.gz", "dientes_sup.stl", "dientes_inf.stl", "volume.nii.gz", "cbct.json"}
+BASE = {"labels.nii.gz", "dientes_sup.stl", "dientes_inf.stl", "volume.nii.gz", "teeth.nii.gz", "cbct.json"}
 ALLOWED = BASE | {"pano_mx.png", "pano_md.png"}
 
 
@@ -106,6 +106,68 @@ FALSO = PredictorFalso()
 H.get_predictor = lambda: FALSO
 H.MODEL_INFO.update({"spacing_mm": 0.312, "dataset": "FALSO", "device": "cpu"})
 
+# ---- dientes uno a uno: se sustituye TotalSegmentator por "cada trozo suelto es un diente" ---------
+# La lista de clases imita la de verdad: índices correlativos que NO son el número del diente.
+CLASES = {1: "lower_jawbone", 2: "upper_jawbone", 10: "implant",
+          11: "upper_right_central_incisor_fdi11", 12: "upper_right_lateral_incisor_fdi12",
+          19: "upper_left_central_incisor_fdi21", 26: "upper_left_third_molar_fdi28",
+          27: "lower_left_central_incisor_fdi31", 35: "lower_right_central_incisor_fdi41",
+          42: "lower_right_third_molar_fdi48", 43: "left_mandibular_incisive_canal_fdi103",
+          45: "lingual_canal", 46: "upper_right_central_incisor_pulp_fdi111",
+          77: "lower_right_third_molar_pulp_fdi148"}
+RECORTE_TEETH = 0                       # > 0: el modelo falso devuelve una rejilla recortada
+
+
+def dientes_falsos(nifti_in, out_file):
+    """Arriba, cada trozo recibe por turno los índices 11 y 19 (dientes 11 y 21); abajo, 27 y 35 (31 y 41)."""
+    from scipy import ndimage as ndi
+    img = sitk.ReadImage(str(nifti_in)); a = sitk.GetArrayFromImage(img)
+    mitad = a.shape[0] // 2
+    seg = np.zeros(a.shape, np.uint8)
+    for zona, umbral, indices in ((slice(mitad, None), 1000, (11, 19)), (slice(None, mitad), 500, (27, 35))):
+        trozos, n = ndi.label(a[zona] > umbral)
+        for k in range(1, n + 1):
+            seg[zona][trozos == k] = indices[(k - 1) % 2]
+    out = sitk.GetImageFromArray(seg); out.CopyInformation(img)
+    if RECORTE_TEETH:
+        r = RECORTE_TEETH; out = out[r:-r, r:-r, r:-r]
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    sitk.WriteImage(out, str(out_file), True)
+    return out_file
+
+
+H.teeth_classes = lambda: dict(CLASES)
+H.run_teeth = dientes_falsos
+
+lut, nombres = H.tooth_codes(CLASES)
+assert [int(lut[i]) for i in (1, 10, 11, 19, 26, 27, 42, 43, 45, 46, 77)] == [1, 10, 11, 21, 28, 31, 48, 103, 105, 111, 148]
+assert nombres[21] == "upper_left_central_incisor_fdi21" and lut[0] == 0 and lut[3] == 0
+assert H.tooth_codes({**CLASES, 78: "estructura_nueva"})[0][78] == 200       # sin número: del 200 en adelante
+try:
+    H.tooth_codes({11: "a_fdi11", 12: "b_fdi11"}); raise SystemExit("dos clases con el mismo código")
+except RuntimeError:
+    pass
+print("OK  cada clase del modelo recibe su número FDI")
+
+
+def comprobar_dientes(out, lab, esperados):
+    """teeth.nii.gz: misma rejilla que las etiquetas, códigos FDI y un JSON que describe lo que hay."""
+    t = out["teeth"]; img = sitk.ReadImage(str(UPLOADS / "teeth.nii.gz")); a = sitk.GetArrayFromImage(img)
+    assert img.GetPixelID() == sitk.sitkUInt8 and img.GetSize() == lab.GetSize()
+    assert np.allclose(img.GetOrigin(), lab.GetOrigin()) and np.allclose(img.GetDirection(), lab.GetDirection())
+    assert t["fdi"] == esperados == sorted(int(c) for c in np.unique(a) if c), (t["fdi"], np.unique(a))
+    e = sitk.GetArrayFromImage(lab)
+    assert np.isin(a, [11, 21])[e == 3].all() and np.isin(a, [31, 41])[e == 4].all(), "un diente quedó en la otra arcada"
+    assert t["agreement_pct"] == 100.0
+    for code, s in t["structures"].items():
+        m = a == int(code); idx = np.argwhere(m)[:, ::-1]                   # x,y,z
+        assert s["voxels"] == int(m.sum()) and s["name"] == nombres[int(code)]
+        centro = np.array(img.TransformContinuousIndexToPhysicalPoint([float(v) for v in idx.mean(0)]))
+        assert np.allclose(s["centroid_mm"], centro, atol=0.02), (code, s["centroid_mm"], centro)
+        lo, hi = np.array(s["bounds_mm"]); assert (lo <= centro + 1e-6).all() and (centro <= hi + 1e-6).all()
+        assert abs(s["volume_mm3"] - m.sum() * np.prod(img.GetSpacing())) < 0.1
+    return a
+
 
 def comprobar_volumen(out, lab):
     """volume.nii.gz: int16, misma rejilla que las etiquetas (recorte con desplazamiento entero) y el
@@ -145,6 +207,7 @@ def comprobar(nombre, direction, fichero, fmt_en_url=True):
     lab = sitk.ReadImage(str(UPLOADS / "labels.nii.gz"))
     assert np.allclose(np.array(lab.GetDirection()).reshape(3, 3), D, atol=1e-6)
     comprobar_volumen(out, lab)
+    comprobar_dientes(out, lab, [11, 31])                              # una esfera arriba y otra abajo
     assert out["viewer"]["curves"] == {} and any("curva" in w for w in out["warnings"])   # dos esferas no son una arcada
     meta = json.loads((UPLOADS / "cbct.json").read_text(encoding="utf-8"))
     assert meta["uploaded"] and meta["meshes"]["dientes_sup"]["pieces"] == 1 and "timings_ms" in meta
@@ -206,6 +269,7 @@ for nombre, D, dtype in (("arcadas", I, np.int16), ("arcadas_giro", GIRO, np.int
     assert {p.name for p in UPLOADS.iterdir()} == ALLOWED, sorted(p.name for p in UPLOADS.iterdir())
     lab = sitk.ReadImage(str(UPLOADS / "labels.nii.gz"))
     comprobar_volumen(out, lab)                                                    # también cuando el CBCT llega en float
+    comprobar_dientes(out, lab, [11, 21, 31, 41])                                  # 13 dientes por arcada, de dos en dos
     v = out["viewer"]; assert v["volume"]["window"]["high"] > v["volume"]["window"]["low"]
     for arch, (a, b, z0, _) in ARCOS.items():
         c = v["curves"][arch]; pts = np.array(c["points_mm"]); n_ext = int(c["extended_mm"] / c["step_mm"])
@@ -235,6 +299,40 @@ for arch, cs in curvas.items():                                                 
         assert cKDTree(cs[0]).query(otra)[0].max() < 0.8, f"{arch}: la curva depende de la matriz de dirección"
 print("OK  la curva no depende de cómo venga orientado el archivo")
 import shutil as _sh; _sh.copy(UPLOADS / "pano_md.png", "/tmp/pano_md_fantoma.png")
+
+# ---- dientes uno a uno: casos límite ---------------------------------------------------------------
+def pedir(nombre, **extra):
+    for f in UPLOADS.iterdir(): f.unlink()
+    return H.handler({"id": nombre, "input": {"cbct_url": f"{URL}/t/arcadas_giro.nii.gz", "result_url": f"{URL}/subida/t", **extra}})
+
+
+RECORTE_TEETH = 3                                    # el modelo devuelve otra rejilla: se lleva a la de las etiquetas
+out = pedir("dientes_otra_rejilla"); lab = sitk.ReadImage(str(UPLOADS / "labels.nii.gz"))
+assert out["teeth"]["fdi"] == [11, 21, 31, 41] and out["teeth"]["agreement_pct"] == 100.0, out["teeth"]
+assert sitk.ReadImage(str(UPLOADS / "teeth.nii.gz")).GetSize() == lab.GetSize()
+RECORTE_TEETH = 0
+print("OK  dientes: una rejilla distinta se lleva a la de labels.nii.gz")
+
+out = pedir("sin_dientes_uno_a_uno", per_tooth=False)
+assert out["teeth"] is None and "teeth.nii.gz" not in out["files"] and "teeth" not in out["timings_ms"]
+assert not (UPLOADS / "teeth.nii.gz").exists() and "refresh_worker" not in out
+print("OK  per_tooth=false: no se separan los dientes")
+
+def sin_gpu(*a, **k): raise RuntimeError("CUDA out of memory: fallo simulado")
+H.run_teeth = sin_gpu
+out = pedir("dientes_fallan")
+assert "error" not in out and out["uploaded"] and out["teeth"] is None and out["refresh_worker"] is True, out
+assert any("uno a uno" in w for w in out["warnings"]) and "teeth.nii.gz" not in out["files"]
+assert (UPLOADS / "labels.nii.gz").exists() and not (UPLOADS / "teeth.nii.gz").exists()
+assert json.loads((UPLOADS / "cbct.json").read_text(encoding="utf-8"))["teeth"] is None
+print("OK  si falla el modelo por diente, el job entrega todo lo demás y pide worker nuevo")
+
+H.run_teeth = lambda nifti_in, out_file: dientes_falsos(nifti_in, out_file) and sitk.WriteImage(
+    sitk.ReadImage(str(out_file)) * 0 + 99, str(out_file)) or out_file           # una etiqueta que no existe
+out = pedir("dientes_etiqueta_rara")
+assert out["teeth"] is None and any("no está en su lista" in w for w in out["warnings"]), out["warnings"]
+H.run_teeth = dientes_falsos
+print("OK  una etiqueta fuera de la lista del modelo no se cuela en teeth.nii.gz")
 
 # ---- errores: mensaje limpio y sin dejar basura ---------------------------------------------------
 e = H.handler({"id": "e1", "input": {}});                                         assert "cbct_url" in e["error"], e
