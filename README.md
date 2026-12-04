@@ -124,6 +124,12 @@ El build descarga los pesos de Zenodo (~230 MB, con md5) y los de la tarea `teet
 (tres modelos, desde sus releases de GitHub), y termina con una prueba de humo que carga el modelo en
 CPU y comprueba que los de `teeth` están en su sitio: si nnunetv2, torch y los pesos no encajan, falla
 ahí y no en el primer job.
+
+`torchvision` se instala a la vez que `torch` y del mismo índice (`cu128`; 2.11.0 ↔ 0.26.0). No está
+en `requirements.txt`, pero llega por `nnunetv2 → dynamic-network-architectures → timm`, y si pip lo
+trae de PyPI viene compilado para otra versión de CUDA: los dientes uno a uno fallan con
+`operator torchvision::nms does not exist` y el resto del job sale bien. El build lo comprueba justo
+después de instalar las dependencias. Al subir de versión de torch, sube también `TORCHVISION_VERSION`.
 También puedes conectar el repo de GitHub al endpoint y dejar que Runpod construya la imagen.
 
 Endpoint (Serverless → New Endpoint → imagen Docker), tipo cola (queue-based):
